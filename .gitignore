@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+# Python / Jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+# R
+.Rhistory
+.RData
+.Rproj.user/
+# Java build output
+*.class
+# Secrets
+.env
