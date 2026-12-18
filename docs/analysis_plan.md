@@ -1,0 +1,169 @@
+# Analysis plan
+
+*Written on 2026-12-17, before any model was fit or any outcome was looked at. The data was checked only for the dates and counties it covers. Any later change is listed under [Deviations](#deviations) with its reason; nothing above that section changes once results exist.*
+
+## 1. Question
+
+In a COVID-19 surge, the State of California holds **K** surge ICU units. A unit is one staffed, equipped ICU bed that can be sent to any county that has an ICU. Each week the state decides where its units go. They arrive `lead_days` later (7) and stay for `hold_days` (7). Which placement leaves the fewest **unmet ICU patient-days**? And does a forecast-driven optimal placement beat the simple rules a state would realistically use?
+
+The 2020 project asked the same question about ventilators and deaths. This rebuild changes two things on purpose:
+
+- **The unit is an ICU bed, not a ventilator.** Ventilator counts by county were never published; ICU census and capacity were, daily.
+- **The objective is unmet ICU demand, not deaths.** The effect of a shortage on deaths can't be identified from county data, because sicker places both fill their ICUs and have more deaths. Section 8 turns unmet demand into deaths, but only as a labeled scenario.
+
+## 2. Data
+
+All of it is public. Each file is downloaded by `medsupply download` from a pinned URL, and its SHA-256 is recorded. Nothing is committed.
+
+| Name | Source | Used for |
+|---|---|---|
+| `hospital` | CDPH, Statewide COVID-19 Hospital County Data (data.chhs.ca.gov, archived), daily from 2020-03-27, 56 counties | ICU demand and capacity |
+| `cases` | NYT covid-19-data, `us-counties-2020/2021/2022.csv`, filtered to California by state *and* county | Case-based features; the 2020 method |
+| `population` | Census Bureau PEP, county totals (vintage 2023, 2020 base) | Rates per 100k; the population rule |
+| `svi` | CDC/ATSDR Social Vulnerability Index 2018, California counties (ranked within the state) | Equity weights |
+| `beds` | HCAI, licensed and certified healthcare facility bed types and counts | A reference point for capacity, and a sensitivity analysis |
+
+**Counties.** The allocation covers the 56 counties in the hospital data (Alpine and Sierra have no hospital). A county can hold at most `⌊cap_ratio × C_i⌋` units, so a county with almost no normal capacity effectively can't receive any. Its patients are treated elsewhere and are already counted there.
+
+## 3. Definitions
+
+**Dates.** A decision is made on date *t*. It uses only data dated on or before `t − report_lag_days` (*t − 1*), called the *last observed date*. The units placed cover the held days `t + lead_days … t + lead_days + hold_days − 1`, which is *t + 7 … t + 13*. Counted from the last observed date, the forecast horizons are 8 to 14 days. `report_lag_days` applies to every policy and to capacity, not only to forecasts.
+
+For county *i* on day *d*:
+
+- **Demand, `D_id`:** COVID ICU patients, confirmed plus suspected. A missing suspected count is taken as 0. Suspected-patient reporting thinned out over 2021–22, so a sensitivity analysis uses confirmed patients only.
+- **Normal capacity, `C_i`:**
+  - Computed once per test window, as the median of `D_id` plus available ICU beds over the `baseline_days` (56) days ending on the window's first last-observed date.
+  - That sum is staffed ICU beds minus non-COVID ICU patients: the ICU room for COVID patients that the county actually had before the wave.
+  - It stays fixed within a window, so beds added during the surge are not counted as normal capacity.
+  - It depends on the non-COVID census at the time. That census is high in the spring 2021 baseline (Delta), when deferred care came back, and in the autumn 2021 baseline (Omicron), when staffing was short.
+  - Each window's `C` is reported next to licensed ICU beds (HCAI), so readers can see how much it moves.
+- **Unmet demand, `U_id(x) = max(0, D_id − C_i − x_i)`,** in patient-days, where `x_i` is the number of units the county holds on day *d*.
+  - It counts patients above normal capacity, who had to be absorbed by improvised surge measures: hallway beds, transfers, cancelled surgery, stretched staffing.
+  - It is not "patients who went without care". See section 9 for why it is also undercounted.
+- **K:** `⌊k_share × Σ_i C_i⌋` for each window, using that window's own capacity. The primary `k_share` is 0.10; 0.05 and 0.20 are also run.
+- **Decision dates:** every Monday within a test window. Units can move every week. Moving them has no cost in this model, which is a stated limitation.
+
+## 4. Periods
+
+| Period | Dates | Role |
+|---|---|---|
+| Development | Data from 2020-04-01 to 2020-10-31. Decision dates are Mondays from `dev_score_start` (2020-06-01) to 2020-10-26. | Build features and choose the forecast model. Includes the summer 2020 wave. |
+| **Primary test** | Decisions 2020-11-02 to 2021-02-22 (17 weeks) | The winter 2020–21 wave. The verdict is decided here. |
+| Secondary test 1 | 2021-07-12 to 2021-09-27 (12 weeks) | The Delta wave |
+| Secondary test 2 | 2021-12-13 to 2022-02-14 (10 weeks) | The Omicron wave |
+
+The choice of forecast model is frozen at the end of development. During the test windows, the chosen model is **refit at every decision date** on all data up to the last observed date. Nothing is ever fit on the future. All settings are fixed in `configs/default.toml` before results; development only picks one of the candidates below.
+
+## 5. Forecasts (`forecast`)
+
+**Target:** daily demand `D_id` for each held day, at horizons of 8 to 14 days from the last observed date. Forecasts are made on the scale `log1p(D)`, since `D = 0` is common in small counties.
+
+**Candidates:**
+1. **Persistence:** the last observed demand.
+2. **Local trend:** the county's growth rate in `log1p(D)` over the last `history_days` (14 days), from a least-squares slope, projected forward.
+   - The rate is shrunk toward the statewide rate: `r̃_i = (n_i r_i + n0 r_state) / (n_i + n0)`.
+   - `n_i` is the county's mean demand over the same 14 days, and `n0 = shrink_n0` (10 patients).
+   - A small county's own rate is mostly noise, so the statewide rate dominates there.
+3. **Pooled negative-binomial GLM:**
+   - It models log E[D at horizon h] from: `log1p` of current demand; its 7- and 14-day changes; `log1p` of cases per 100k over the last 7 and 14 days, and the change between them; and the statewide growth rate of ICU demand.
+   - One model is fit per horizon, across all counties. Pooling avoids the 2020 problem of one regression per county on about a dozen weekly rows.
+
+**Uncertainty: scenarios from past errors.**
+- For every model, forecasts are also made from **every day** (not just Mondays) since `dev_start + history_days`.
+- The *error pool* for a decision on date *t* holds every forecast origin whose full horizon (8 to 14 days ahead) had been observed by *t*'s last observed date. It is an expanding window, and in the test windows it includes errors from earlier windows, since by then they are past data.
+- A scenario takes one origin's **whole error matrix**: counties × horizons on the `log1p` scale, added to the current forecast and transformed back. So counties and days move together, as they did in reality.
+- `forecast.scenarios` (500) origins are drawn with replacement.
+- The pool size is reported for every decision. At the first development decision date, about 30 origins are available; by the primary test, about 190.
+- If the summer errors understate the winter spread, scenario coverage in the test shows it, and it is reported.
+
+**Choosing the model:**
+- Each candidate is scored on the development decision dates by the **CRPS of its scenarios on raw patient counts**, summed over counties and held days. The lowest total wins.
+- Summing raw counts weights large counties most. That is intended, since they carry most of the unmet patient-days that the outcome counts.
+- Interval coverage (50% and 90%) is reported for every candidate.
+- If the GLM fails to beat persistence in development, that is reported, and the winner is used whichever it is.
+
+## 6. Allocation policies (`allocate`)
+
+Every policy respects `0 ≤ x_i ≤ ⌊cap_ratio × C_i⌋` and `Σ x_i ≤ K`, with whole units.
+
+**Proportional rules:**
+- Shares are computed over the counties that still have room. Units beyond a county's cap are handed out again among the rest (water-filling) until all K are placed or every county is full.
+- Rounding uses largest remainders. Ties go to the county that comes first alphabetically.
+
+| Policy | Rule |
+|---|---|
+| (a) population | In proportion to county population |
+| (b) cases | In proportion to cases in the last 14 days |
+| (c) ICU census | In proportion to current COVID ICU demand |
+| (c′) current excess | In proportion to current excess demand `max(0, D − C)`. If no county is above capacity, this falls back to (c). |
+| (d) 2020 growth method | Each county's growth rate from a log-linear fit to cumulative cases since its first case, on calendar days (the first 2020 notebook's version, California counties only). Projected demand on held day *d* is a share × the projected new cases in the `stay_days_2020` (14) days ending on *d*. The 2020 death regression is not rebuilt. See `original-2020/README.md`. |
+| &nbsp;&nbsp;(d-lit) | Share = 0.15, the 2020 value. Reported, but it mostly tests that constant, which overstates ICU need about tenfold. |
+| &nbsp;&nbsp;(d-cal) | Share = statewide ICU census ÷ trailing 14-day cases, averaged over the development period. This isolates the growth method, and is the one compared below. |
+| (e) optimizer, point forecast | The optimizer below, given only the median forecast. If persistence wins model choice, this is close to (c′). |
+| (f) **optimizer, scenarios** | The optimizer below, given all scenarios. **This is the main policy.** |
+| (g) oracle | The optimizer given the true future demand. It is a bound that no real policy can reach. |
+
+**The optimizer** minimizes `(1/S) Σ_s Σ_i Σ_d w_i · max(0, D_isd − C_i − x_i)`.
+- Each term is convex and non-increasing in `x_i`. The objective is separable across counties, and the constraints are a budget plus per-county caps.
+- This is a separable convex resource-allocation problem, so a **greedy** solution is exact. It adds one unit at a time to the county with the largest drop in expected weighted unmet demand. This holds for any weights `w_i ≥ 0`, for any number of scenarios, and with whole units and caps.
+- Greedy is the solver. A HiGHS mixed-integer program (`scipy.optimize.milp`) solves the same problem in the tests, and the two must agree.
+- Ties go to the county that comes first alphabetically.
+- A unit whose expected gain is zero is left unplaced, because placing it cannot reduce the expected objective. The number of unplaced units is reported.
+
+**Weights:** `w_i = 1 + λ × SVI_i`, where `SVI_i` is the county's 2018 percentile within California. λ = 0 is the primary setting; λ ∈ {0.5, 1, 2} trace the trade-off between equity and efficiency. The trade-off is reported on two outcomes: total unmet patient-days, and unmet patient-days in counties above the SVI median.
+
+## 7. Evaluation (`backtest`)
+
+**Outcome:** realized unmet ICU patient-days under each policy's placement and the demand that actually occurred, summed over counties and held days, then over a window's decision dates.
+
+**Primary hypothesis.** Decided only on the primary window, with the primary K, lead 7 and λ = 0:
+
+> **H1.** Policy (f) leaves fewer unmet ICU patient-days than the **best** of the simple rules (a), (b), (c) and (c′).
+
+- The test statistic is (f) − best simple rule, in total unmet patient-days over the window. "Best" is chosen after the fact, on the same window.
+- The 95% interval comes from a moving-block bootstrap over decision dates: blocks of 3 weeks, 2000 resamples. The best simple rule is re-chosen inside every resample.
+- **H1 holds only if the whole interval is below 0.**
+- With 17 dates, about 6 blocks, the interval is rough. Alongside it, every week's difference is reported, together with an exact sign-flip test on the weekly differences against the overall best simple rule.
+
+**Reported, without a verdict:**
+- (f) vs (e): what accounting for uncertainty is worth.
+- (f) vs (d-cal) and (d-lit): the gain over the 2020 method.
+- Share of the gap closed: (best simple − f) / (best simple − oracle).
+- The same comparisons on both secondary windows.
+- Sensitivity:
+  - each K share and lead 14
+  - each λ
+  - confirmed-only demand
+  - `baseline_days` of 28 and 112
+  - capacity at licensed ICU beds (HCAI) × the statewide median share of ICU beds free for COVID patients in the baseline
+- Forecast scores in the test windows (CRPS and coverage).
+
+An honest negative result is a valid result. If a simple rule wins, the write-up says so and looks for the reason.
+
+## 8. Deaths: a labeled scenario only
+
+The death figure is shown only as a range:
+- It is the unmet ICU patient-days avoided, times a range of excess-mortality rates per patient-day of strained care.
+- The rates come from published studies, are cited, and are not estimated here.
+- It is printed as an illustration next to the main result, and never used to choose a policy.
+
+## 9. Known limitations, stated up front
+
+- **"Unmet" means strained care, not refused care.** Patients over normal capacity were treated.
+- **Censoring.** Reported demand is capped by the surge capacity each county actually found. Patients boarded in emergency departments or wards may not be counted as ICU patients, and some counties (Imperial, for example) moved patients out. Unmet demand is undercounted exactly where it matters most. Transfers between counties are already part of the reported demand.
+- **Revisions.** The data is the final archived version, not what was known on each date. Every policy is scored on revised data and the forecasts benefit slightly. All policies see the same data, so the comparison stays fair, but absolute numbers are a little optimistic.
+- **Staffing.** Staff, not beds, was the binding limit in winter 2020–21. Units are assumed to arrive staffed.
+- **Moving units has no cost.** A real plan would limit week-to-week changes.
+- **Hindsight.** K, the cap, the test windows and the lead time were chosen in 2026, knowing roughly when the waves happened. They were not tuned on results, but they are not blind to history either.
+
+## 10. Reproducibility
+
+- **Settings:** every setting is in `configs/default.toml`, checked on load.
+- **Saved results:** every stage saves its results under `data/results/<stage>/` with a fingerprint of the config, the source code and the library versions. It also records the checksums of the inputs it read, and loading refuses results made from other inputs.
+- **Run records:** every run writes a record (config, input checksums, git commit, versions) to `data/runs/`.
+- **Seed:** `run.seed`.
+
+## Deviations
+
+*None yet.*

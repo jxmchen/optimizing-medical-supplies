@@ -1,14 +1,14 @@
 # macOS
 .DS_Store
-# Python / Jupyter
+# Python
 __pycache__/
 *.pyc
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
 .ipynb_checkpoints/
-# R
-.Rhistory
-.RData
-.Rproj.user/
-# Java build output
-*.class
+# generated data, results and run records (rebuilt by `uv run medsupply all`)
+data/
 # Secrets
 .env

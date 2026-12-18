@@ -1,0 +1,58 @@
+# Settings for every stage. docs/analysis_plan.md explains each choice; the
+# values below were fixed before any result was computed.
+
+[run]
+seed = 2020
+
+[periods]
+# Models are developed and chosen only on data up to dev_end.
+dev_start = "2020-04-01"
+dev_end = "2020-10-31"
+# First development decision date on which forecast models are scored.
+dev_score_start = "2020-06-01"
+# Weekly decision dates (Mondays). The primary test is the winter 2020-21 wave;
+# the two secondary tests are the Delta (summer 2021) and Omicron waves.
+primary_start = "2020-11-02"
+primary_end = "2021-02-22"
+secondary_starts = ["2021-07-12", "2021-12-13"]
+secondary_ends = ["2021-09-27", "2022-02-14"]
+
+[capacity]
+# A county's normal ICU capacity for COVID patients: the median, over the
+# baseline_days before a test window's first decision date, of COVID ICU
+# patients plus available ICU beds.
+baseline_days = 56
+
+[forecast]
+# Days of history each forecast looks back over (growth rates, trends).
+history_days = 14
+# Demand scenarios drawn for each decision.
+scenarios = 500
+# Shrinkage of a county's growth rate toward the state's, in patients (local trend).
+shrink_n0 = 10.0
+# Every decision on date t, by every policy, uses only data dated on or before
+# t - report_lag_days (the last observed date); capacity baselines too.
+report_lag_days = 1
+
+[allocate]
+# Units held by the state, as shares of statewide normal ICU capacity.
+k_shares = [0.05, 0.10, 0.20]
+primary_k_share = 0.10
+# Units placed on a decision date arrive lead_days later and stay hold_days.
+lead_days = 7
+lead_days_alt = [14]
+hold_days = 7
+# A county can't staff more than this many units per bed of normal capacity.
+cap_ratio = 1.0
+# Equity weights: a county's unmet demand counts 1 + lambda x its SVI percentile.
+equity_lambdas = [0.0, 0.5, 1.0, 2.0]
+# The 2020 method: share of cases that need a ventilator (Michigan, April 2020),
+# and the days a case stays in the ICU (turns projected new cases into a census).
+ventilated_share_2020 = 0.15
+stay_days_2020 = 14
+
+[backtest]
+bootstrap = 2000
+# Moving-block bootstrap over decision dates: block length in weeks.
+block_weeks = 3
+confidence = 0.95
