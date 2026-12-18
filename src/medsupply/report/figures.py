@@ -1,0 +1,395 @@
+"""Charts for the README and the notebook, each drawn for light and dark GitHub themes.
+
+Design rules, the same in every chart:
+- Color follows meaning: blue for ICU demand (the main measurement), orange for
+  demand above capacity, gray for references (normal capacity, licensed beds).
+  The palette is the one used across these rebuilds, checked for color-vision
+  deficiency in both themes; marks are labeled directly and every number is
+  also in docs/results.md.
+- Strain (patients / normal capacity) is diverging around 1: blue below, gray
+  at capacity, orange above.
+- One x- and one y-axis per panel, 2px lines, >= 8px markers, a recessive grid.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import matplotlib as mpl
+
+mpl.use("Agg")  # files only, no window
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
+import matplotlib.transforms as transforms
+import numpy as np
+import polars as pl
+from matplotlib.axes import Axes
+from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
+
+from ..store import Results
+
+
+@dataclass(frozen=True)
+class Theme:
+    name: str
+    surface: str
+    text: str
+    text_secondary: str
+    grid: str
+    baseline: str
+    blue: str
+    orange: str
+    aqua: str
+    reference: str
+    band: str  # background shading for the test windows
+
+
+LIGHT = Theme(
+    "light",
+    "#ffffff",
+    "#191919",
+    "#666666",
+    "#e7e7e7",
+    "#c2c2c2",
+    "#257de0",
+    "#f47230",
+    "#00b894",
+    "#9c9c9c",
+    "#f3f3f3",
+)
+DARK = Theme(
+    "dark",
+    "#191919",
+    "#efefef",
+    "#9c9c9c",
+    "#303030",
+    "#474747",
+    "#338ced",
+    "#e76624",
+    "#00a888",
+    "#7a7a7a",
+    "#242424",
+)
+THEMES = (LIGHT, DARK)
+DPI = 200  # the notebook lowers this to keep its file small
+
+WINDOW_NAMES = {
+    "primary": "Winter 2020\u201321 (primary test)",
+    "secondary-1": "Delta",
+    "secondary-2": "Omicron",
+}
+
+
+def minus(text: str) -> str:
+    """Typographic minus signs before numbers; hyphens in words and ranges stay."""
+    return re.sub(r"(?<![\w])-(?=\d)", "\u2212", text)
+
+
+@contextmanager
+def _figure(
+    theme: Theme, width: float = 8.0, height: float = 4.2, ncols: int = 1
+) -> Iterator[tuple[Figure, Any]]:
+    with plt.rc_context(
+        {
+            "font.family": "DejaVu Sans",
+            "font.size": 10,
+            "text.color": theme.text,
+            "axes.labelcolor": theme.text_secondary,
+            "xtick.color": theme.text_secondary,
+            "ytick.color": theme.text_secondary,
+            "axes.edgecolor": theme.baseline,
+            "figure.facecolor": theme.surface,
+            "axes.facecolor": theme.surface,
+            "savefig.facecolor": theme.surface,
+            "text.parse_math": False,
+        }
+    ):
+        fig, axes = plt.subplots(1, ncols, figsize=(width, height), layout="constrained")
+        for ax in np.atleast_1d(axes):
+            ax.set_axisbelow(True)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            ax.tick_params(length=0)
+        try:
+            yield fig, axes
+        finally:
+            plt.close(fig)
+
+
+def _title(fig: Figure, ax: Axes, theme: Theme, title: str, subtitle: str) -> None:
+    """Title and subtitle at the figure's left edge, a fixed distance above the plot."""
+    ax.set_title(" ", pad=34)
+    anchor = transforms.blended_transform_factory(fig.transFigure, ax.transAxes)
+    styles: tuple[tuple[str, int, dict[str, Any]], ...] = (
+        (title, 27, {"fontsize": 12.5, "fontweight": "bold", "color": theme.text}),
+        (subtitle, 9, {"fontsize": 9.5, "color": theme.text_secondary}),
+    )
+    for text, offset, style in styles:
+        note = ax.annotate(
+            minus(text),
+            xy=(0.012, 1),
+            xycoords=anchor,
+            xytext=(0, offset),
+            textcoords="offset points",
+            va="bottom",
+            ha="left",
+            annotation_clip=False,
+            **style,
+        )
+        note.set_in_layout(False)
+
+
+def _label(ax: Axes, theme: Theme, text: str, xy: tuple[Any, float], **kw: Any) -> None:
+    style: dict[str, Any] = {
+        "xytext": (6, 0),
+        "textcoords": "offset points",
+        "va": "center",
+        "fontsize": 9,
+        "color": theme.text,
+    }
+    ax.annotate(minus(text), xy, **(style | kw))
+
+
+def _save(fig: Figure, out_dir: Path, stem: str, theme: Theme) -> Path:
+    path = out_dir / (f"{stem}.png" if theme.name == "light" else f"{stem}-dark.png")
+    fig.savefig(path, dpi=DPI)
+    return path
+
+
+def _thousands(x: float, _: object) -> str:
+    return minus(f"{x:,.0f}")
+
+
+def _num(value: Any) -> float:
+    """A Polars scalar (sum, max, median) as a float; null as 0."""
+    return 0.0 if value is None else float(value)
+
+
+def _datenum(day: date) -> float:
+    return float(mdates.date2num(day))  # type: ignore[no-untyped-call]
+
+
+def _dates(ax: Axes, months: tuple[int, ...], fmt: str) -> None:
+    locator: Any = mdates.MonthLocator(bymonth=months)  # type: ignore[no-untyped-call]
+    formatter: Any = mdates.DateFormatter(fmt)  # type: ignore[no-untyped-call]
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(formatter)
+
+
+def _months(ax: Axes) -> None:
+    _dates(ax, (1, 4, 7, 10), "%b\n%Y")
+
+
+# --- the waves ------------------------------------------------------------------------
+
+
+def statewide_chart(describe: Results, out_dir: Path, theme: Theme) -> Path:
+    s = describe.tables["statewide"].sort("date")
+    with _figure(theme, height=4.4) as (fig, ax):
+        ax.grid(axis="y", color=theme.grid, linewidth=0.8)
+        for name, info in describe.facts.items():
+            lo, hi = date.fromisoformat(info["held_start"]), date.fromisoformat(info["held_end"])
+            ax.axvspan(lo, hi, color=theme.band, zorder=0, linewidth=0)
+            ax.hlines(
+                info["normal_capacity"], lo, hi, color=theme.reference, linewidth=2,
+                linestyles=(0, (4, 2)),
+            )  # fmt: skip
+            ax.annotate(
+                f"{WINDOW_NAMES.get(name, name)}\n"
+                f"{info['unmet_patient_days_no_units']:,.0f} patient-days\nover capacity",
+                (lo, 1),
+                xycoords=("data", "axes fraction"),
+                xytext=(4, -4),
+                textcoords="offset points",
+                va="top",
+                fontsize=8.5,
+                color=theme.text_secondary,
+            )
+        ax.plot(s["date"], s["demand"], color=theme.blue, linewidth=2)
+        first = next(iter(describe.facts.values()))
+        _label(
+            ax,
+            theme,
+            "normal capacity",
+            (date.fromisoformat(first["held_end"]), first["normal_capacity"]),
+            color=theme.text_secondary,
+            va="bottom",
+            ha="right",
+            xytext=(-2, 3),
+        )
+        peak = s.row(int(s["demand"].arg_max() or 0), named=True)
+        _label(ax, theme, f"{peak['demand']:,} patients", (peak["date"], peak["demand"]))
+        ax.set_ylim(0, _num(s["demand"].max()) * 1.25)
+        ax.yaxis.set_major_formatter(FuncFormatter(_thousands))
+        ax.set_ylabel("COVID-19 patients in ICU")
+        _months(ax)
+        _title(
+            fig,
+            ax,
+            theme,
+            "California's COVID-19 ICU patients, against normal capacity",
+            "Shaded: days surge units are held. Dashed: statewide normal capacity. "
+            "Excess is counted per county.",
+        )
+        return _save(fig, out_dir, "statewide", theme)
+
+
+def _strain_cmap(theme: Theme) -> LinearSegmentedColormap:
+    # the neutral at capacity must stand apart from the surface: near-white on
+    # light, mid-gray on dark (the dark band color would vanish into the page)
+    middle = theme.reference if theme is DARK else theme.band
+    return LinearSegmentedColormap.from_list(
+        f"strain-{theme.name}", [theme.blue, middle, theme.orange]
+    )
+
+
+def strain_chart(describe: Results, out_dir: Path, theme: Theme, top: int = 20) -> Path:
+    """Primary window: patients / normal capacity per day, for the counties with the
+    most unmet patient-days (with no surge units)."""
+    by = describe.tables["by_county"].filter(pl.col("window") == "primary")
+    names = by.sort("unmet_patient_days", descending=True)["county"].head(top).to_list()
+    held = describe.tables["held"].filter(
+        (pl.col("window") == "primary") & pl.col("county").is_in(names)
+    )
+    dates = sorted(set(held["date"]))
+    grid = (
+        held.pivot(on="date", index="county", values="strain")
+        .join(pl.DataFrame({"county": names, "order": range(len(names))}), on="county")
+        .sort("order")
+    )
+    values = grid.select([str(d) for d in dates]).to_numpy().astype(float)
+    with _figure(theme, width=8.4, height=5.6) as (fig, ax):
+        image = ax.imshow(
+            values,
+            aspect="auto",
+            interpolation="nearest",
+            cmap=_strain_cmap(theme),
+            norm=TwoSlopeNorm(vmin=0.0, vcenter=1.0, vmax=3.0),
+            extent=(
+                _datenum(dates[0]),
+                _datenum(dates[-1]) + 1,
+                len(names) - 0.5,
+                -0.5,
+            ),
+        )
+        ax.set_yticks(range(len(names)), grid["county"].to_list(), fontsize=8.5)
+        ax.xaxis_date()
+        _dates(ax, tuple(range(1, 13)), "%b %Y")
+        for side in ("left", "bottom"):
+            ax.spines[side].set_visible(False)
+        bar = fig.colorbar(image, ax=ax, shrink=0.7, pad=0.02, extend="max")
+        bar.set_ticks([0, 1, 2, 3], labels=["0", "1 = at capacity", "2", "3+"])
+        bar.outline.set_visible(False)
+        bar.ax.tick_params(length=0, labelsize=8.5, colors=theme.text_secondary)
+        bar.set_label("ICU patients ÷ normal capacity", color=theme.text_secondary)
+        _title(
+            fig,
+            ax,
+            theme,
+            "Winter 2020\u201321: where ICUs ran over",
+            f"The {top} counties with the most ICU patient-days above normal capacity, "
+            "on the days surge units would be held.",
+        )
+        return _save(fig, out_dir, "strain", theme)
+
+
+def unmet_chart(describe: Results, out_dir: Path, theme: Theme, top: int = 12) -> Path:
+    by = describe.tables["by_county"].filter(pl.col("window") == "primary")
+    info = describe.facts["primary"]
+    ranked = by.sort("unmet_patient_days", descending=True)
+    head = ranked.head(top)
+    rest = ranked.tail(max(0, ranked.height - top))
+    labels = [*head["county"].to_list(), f"{rest.height} other counties"]
+    values = [*head["unmet_patient_days"].to_list(), _num(rest["unmet_patient_days"].sum())]
+    with _figure(theme, height=4.8) as (fig, ax):
+        ax.grid(axis="x", color=theme.grid, linewidth=0.8)
+        y = np.arange(len(labels))[::-1]
+        colors = [theme.orange] * head.height + [theme.reference]
+        ax.barh(y, values, height=0.62, color=colors)
+        for yi, v in zip(y, values, strict=True):
+            _label(ax, theme, f"{v:,.0f}", (v, yi), fontsize=8.5)
+        ax.set_yticks(y, labels, fontsize=9)
+        ax.set_xlim(0, max(*values, 1.0) * 1.15)
+        ax.xaxis.set_major_formatter(FuncFormatter(_thousands))
+        ax.set_xlabel("ICU patient-days above normal capacity, with no surge units")
+        ax.spines["left"].set_visible(False)
+        _title(
+            fig,
+            ax,
+            theme,
+            f"Winter 2020\u201321: {info['unmet_patient_days_no_units']:,.0f} ICU patient-days "
+            "above normal capacity",
+            f"K = {info['k_primary']} surge units could absorb at most "
+            f"{info['k_absorbable_bound']:,.0f} of them, even moved daily to wherever the "
+            "excess was.",
+        )
+        return _save(fig, out_dir, "unmet", theme)
+
+
+def capacity_chart(describe: Results, out_dir: Path, theme: Theme) -> Path:
+    c = describe.tables["capacity"].filter(
+        (pl.col("window") == "primary") & (pl.col("icu_licensed") > 0) & (pl.col("capacity") > 0)
+    )
+    with _figure(theme, width=6.6, height=5.0) as (fig, ax):
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.grid(color=theme.grid, linewidth=0.8)
+        lo, hi = 1.0, _num(c["icu_licensed"].max()) * 1.6
+        line = np.array([lo, hi])
+        ax.plot(line, line, color=theme.reference, linewidth=1.5, linestyle=(0, (4, 2)))
+        ax.plot(line, line / 2, color=theme.reference, linewidth=1, linestyle=(0, (1, 2)))
+        _label(ax, theme, "all licensed beds", (hi / 1.9, hi / 1.9), color=theme.text_secondary,
+               va="bottom", ha="right", xytext=(0, 4))  # fmt: skip
+        _label(ax, theme, "half", (2.5, 1.25), color=theme.text_secondary,
+               va="top", ha="left", xytext=(6, -2))  # fmt: skip
+        ax.plot(
+            c["icu_licensed"], c["capacity"], "o", markersize=8, color=theme.blue,
+            markeredgecolor=theme.surface, markeredgewidth=1.5, zorder=3,
+        )  # fmt: skip
+        for row in c.sort("icu_licensed", descending=True).head(4).iter_rows(named=True):
+            _label(ax, theme, row["county"], (row["icu_licensed"], row["capacity"]), fontsize=8.5)
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(lo, hi)
+        fmt = FuncFormatter(lambda x, _: f"{x:,.0f}")
+        ax.xaxis.set_major_formatter(fmt)
+        ax.yaxis.set_major_formatter(fmt)
+        ax.set_xlabel("Licensed adult ICU beds today (HCAI register, 2026)")
+        ax.set_ylabel("Normal capacity for COVID patients, autumn 2020")
+        median = _num((c["capacity"] / c["icu_licensed"]).median())
+        left_out = describe.tables["capacity"].filter(pl.col("window") == "primary").height
+        left_out -= c.height
+        _title(
+            fig,
+            ax,
+            theme,
+            "Autumn 2020 normal capacity: under half the licensed ICU beds",
+            f"Median ratio {median:.2f}. Beds from the 2026 register. "
+            f"Not shown: {left_out} counties with a zero.",
+        )
+        return _save(fig, out_dir, "capacity", theme)
+
+
+Chart = Callable[[Results, Path, Theme], Path]
+
+CHARTS: dict[str, tuple[Chart, ...]] = {
+    "describe": (statewide_chart, strain_chart, unmet_chart, capacity_chart),
+}
+
+
+def draw_all(results: dict[str, Results], out_dir: Path) -> list[Path]:
+    """Every chart in both themes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for stage, charts in CHARTS.items():
+        for chart in charts:
+            for theme in THEMES:
+                paths.append(chart(results[stage], out_dir, theme))
+    return paths

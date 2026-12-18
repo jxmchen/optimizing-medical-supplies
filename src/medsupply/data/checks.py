@@ -9,11 +9,11 @@ large demand was in the test windows.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 
 import polars as pl
 
-from .. import config
+from .. import capacity, config
 from . import DataError
 from .tidy import Tidy
 
@@ -36,13 +36,8 @@ class Check:
 
 
 def baseline_days(cfg: config.Config, days: int) -> dict[str, tuple[date, date]]:
-    """Each test window's capacity baseline: `days` days ending on its first last-observed date."""
-    lag = cfg.forecast.report_lag_days
-    out = {}
-    for name, (start, _) in cfg.periods.windows().items():
-        last = start - timedelta(days=lag)
-        out[name] = (last - timedelta(days=days - 1), last)
-    return out
+    """Each test window's capacity baseline (the same dates capacity.py uses)."""
+    return {w.name: w.baseline(days) for w in capacity.windows(cfg)}
 
 
 def _in(d: pl.DataFrame, lo: date, hi: date) -> pl.DataFrame:

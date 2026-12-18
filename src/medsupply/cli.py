@@ -13,7 +13,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from . import config, store, tracking
+from . import config, describe, store, tracking
 from .data import DataError, checks, download, tidy
 from .data.sources import SOURCES
 
@@ -69,8 +69,56 @@ def _cmd_data(cfg: config.Config, _: argparse.Namespace) -> int:
     return 0
 
 
+def _data(cfg: config.Config, run: tracking.Run) -> store.Results:
+    """The tidy tables, refused if the raw files changed since they were built."""
+    run.inputs = download.checksums()
+    return store.load("data", cfg, inputs=run.inputs)
+
+
+def _cmd_describe(cfg: config.Config, _: argparse.Namespace) -> int:
+    with tracking.track("describe", cfg) as run:
+        data = _data(cfg, run)
+        daily, counties = data.tables["daily"], data.tables["counties"]
+        caps = describe.capacity_table(daily, counties, cfg)
+        held = describe.held_days(daily, caps, cfg)
+        facts = describe.window_facts(held, caps, cfg)
+        path = store.save(
+            "describe",
+            cfg,
+            {
+                "capacity": caps,
+                "statewide": describe.statewide(daily, caps, cfg),
+                "held": held,
+                "by_county": describe.by_county(held),
+                "suspected_by_month": data.tables["suspected_by_month"],
+            },
+            facts,
+            inputs=run.inputs,
+        )
+        run.output(path)
+        run.log(**{f"{k}_unmet": v["unmet_patient_days_no_units"] for k, v in facts.items()})
+    for name, f in facts.items():
+        print(
+            f"{name}: K = {f['k_primary']} units, {f['counties_over_capacity']} counties over "
+            f"normal capacity, {f['unmet_patient_days_no_units']:,.0f} unmet ICU patient-days "
+            f"with no surge units, at most {f['k_absorbable_bound']:,.0f} absorbable by K"
+        )
+    return 0
+
+
+def _cmd_report(cfg: config.Config, args: argparse.Namespace) -> int:
+    from .report import figures
+
+    out = args.out if getattr(args, "out", None) else config.DOCS_DIR
+    inputs = download.checksums()
+    saved = {name: store.load(name, cfg, inputs=inputs) for name in figures.CHARTS}
+    paths = figures.draw_all(saved, out / "figures")
+    print(f"{len(paths)} figures -> {out / 'figures'}")
+    return 0
+
+
 # Stages run by `medsupply all`, in order. (`download` is separate: it needs the network.)
-PIPELINE: tuple[str, ...] = ("data",)
+PIPELINE: tuple[str, ...] = ("data", "describe", "report")
 
 
 def _cmd_all(cfg: config.Config, args: argparse.Namespace) -> int:
@@ -86,6 +134,8 @@ STAGES: dict[str, tuple[Command, str]] = {
     "config": (_cmd_config, "print the resolved settings"),
     "download": (_cmd_download, "fetch the public data into data/raw/ and check checksums"),
     "data": (_cmd_data, "tidy daily county tables and check them"),
+    "describe": (_cmd_describe, "ICU demand against normal capacity, statewide and by county"),
+    "report": (_cmd_report, "figures (light and dark) under docs/"),
     "all": (_cmd_all, "run every stage in order"),
 }
 
@@ -101,6 +151,10 @@ def parser() -> argparse.ArgumentParser:
         if name == "download":
             stage.add_argument("--source", action="append", choices=sorted(SOURCES))
             stage.add_argument("--force", action="store_true", help="download again")
+        if name in {"report", "all"}:
+            stage.add_argument(
+                "--out", type=Path, help="write the report here instead of docs/ (CI uses data/)"
+            )
     return p
 
 
