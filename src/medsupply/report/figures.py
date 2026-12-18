@@ -377,10 +377,113 @@ def capacity_chart(describe: Results, out_dir: Path, theme: Theme) -> Path:
         return _save(fig, out_dir, "capacity", theme)
 
 
+MODEL_NAMES = {"persistence": "Persistence", "local_trend": "Local trend", "glm": "Pooled GLM"}
+IN_TEXT = {"persistence": "persistence", "local_trend": "the local trend", "glm": "the pooled GLM"}
+PERIOD_NAMES = {"development": "Development (summer 2020)", **WINDOW_NAMES}
+
+
+def scores_chart(fc: Results, out_dir: Path, theme: Theme) -> Path:
+    """Each model's CRPS relative to persistence, by period (lead 7)."""
+    totals = pl.DataFrame(fc.facts["totals"])
+    chosen = fc.facts["chosen"]
+    periods = [p for p in PERIOD_NAMES if p in set(totals["period"])]
+    base = {
+        r["period"]: r["crps"] for r in totals.filter(pl.col("model") == "persistence").to_dicts()
+    }
+    best = {p: totals.filter(pl.col("period") == p).sort("crps")["model"][0] for p in periods[1:]}
+    winners = set(best.values())
+    title = f"Development chose {IN_TEXT[chosen]}"
+    if len(winners) == 1 and winners != {chosen}:
+        title += f"; {IN_TEXT[winners.pop()]} won every test window"
+    colors = {"persistence": theme.reference, "local_trend": theme.aqua, "glm": theme.blue}
+    every = [
+        {r["period"]: r["crps"] for r in totals.filter(pl.col("model") == m).to_dicts()}
+        for m in colors
+    ]
+    with _figure(theme, height=3.6) as (fig, ax):
+        ax.grid(axis="x", color=theme.grid, linewidth=0.8)
+        y = np.arange(len(periods))[::-1]
+        ax.axvline(1, color=theme.reference, linewidth=1.2, linestyle="--")
+        # persistence (the reference, always at 1) is drawn last as a ring, so it
+        # stays visible when another model lands on top of it
+        for m in ("local_trend", "glm", "persistence"):
+            color = colors[m]
+            rows = {r["period"]: r["crps"] for r in totals.filter(pl.col("model") == m).to_dicts()}
+            xs = [rows[p] / base[p] for p in periods]
+            if m == "persistence":
+                ax.scatter(xs, y, s=110, facecolor="none", edgecolor=color, linewidth=2, zorder=4)
+            else:
+                ax.scatter(xs, y, s=80, color=color, edgecolor=theme.surface, linewidth=1.5,
+                           zorder=3)  # fmt: skip
+            # name each model on the row where the three sit furthest apart
+            spread = [np.ptp([rows_[p] / base[p] for rows_ in every]) for p in periods]
+            row = int(np.argmax(spread))
+            below = m == "local_trend"  # alternate so neighbouring names never touch
+            _label(ax, theme, MODEL_NAMES[m], (xs[row], y[row]),
+                   xytext=(0, -11 if below else 9), ha="center",
+                   va="top" if below else "bottom", fontsize=8.5,
+                   color=theme.text_secondary)  # fmt: skip
+        ax.set_yticks(y, [PERIOD_NAMES[p] for p in periods])
+        ax.set_ylim(-0.6, len(periods) - 0.2)
+        ax.set_xlabel(
+            "CRPS relative to persistence (lower is better; summed over counties and days)"
+        )
+        ax.set_xlim(0, max(1.6, ax.get_xlim()[1]))
+        _title(
+            fig,
+            ax,
+            theme,
+            title,
+            "Forecasts 8 to 14 days ahead, scored as scenarios on patient counts. "
+            "The choice was frozen before any test.",
+        )
+        return _save(fig, out_dir, "forecast-scores", theme)
+
+
+def fan_chart(fc: Results, out_dir: Path, theme: Theme) -> Path:
+    """Statewide scenarios against what happened, chosen model and the GLM side by side."""
+    f = fc.tables["fan"]
+    chosen = fc.facts["chosen"]
+    shown = [chosen, *[m for m in ("glm", "local_trend", "persistence") if m != chosen][:1]]
+    with _figure(theme, width=9.0, height=4.0, ncols=2) as (fig, axes):
+        top = _num(f.filter(pl.col("model").is_in(shown))["q95"].max()) * 1.05
+        top = max(top, _num(f["actual"].max()) * 1.1)
+        for ax, m in zip(axes, shown, strict=True):
+            d = f.filter(pl.col("model") == m).sort("date")
+            ax.grid(axis="y", color=theme.grid, linewidth=0.8)
+            for _, part in d.group_by("decision", maintain_order=True):
+                x = part["date"].to_list()
+                ax.fill_between(x, part["q05"], part["q95"], color=theme.blue, alpha=0.18, lw=0)
+                ax.fill_between(x, part["q25"], part["q75"], color=theme.blue, alpha=0.35, lw=0)
+                ax.plot(x, part["q50"], color=theme.blue, linewidth=1.2)
+            ax.plot(d["date"], d["actual"], color=theme.text, linewidth=2)
+            ax.set_ylim(0, top)
+            ax.yaxis.set_major_formatter(FuncFormatter(_thousands))
+            _dates(ax, (11, 12, 1, 2, 3), "%b")
+            ax.text(0.03, 0.97, MODEL_NAMES[m] + (" (chosen)" if m == chosen else ""),
+                    transform=ax.transAxes, va="top", ha="left", fontsize=10,
+                    fontweight="bold", color=theme.text)  # fmt: skip
+        axes[0].set_ylabel("COVID-19 patients in ICU, statewide")
+        axes[1].set_title(" ", pad=34)  # same top margin as the titled panel
+        last = f.filter(pl.col("model") == shown[0]).sort("date")
+        _label(axes[0], theme, "what happened", (last["date"][-1], last["actual"][-1]),
+               xytext=(-6, -8), ha="right", va="top", fontsize=8.5)  # fmt: skip
+        _title(
+            fig,
+            axes[0],
+            theme,
+            "Winter 2020\u201321: forecasts made 8 to 14 days ahead, week by week",
+            "Bands: the middle 50% and 90% of 500 scenarios, summed over counties. "
+            "Solid line: reported patients.",
+        )
+        return _save(fig, out_dir, "forecast-fan", theme)
+
+
 Chart = Callable[[Results, Path, Theme], Path]
 
 CHARTS: dict[str, tuple[Chart, ...]] = {
     "describe": (statewide_chart, strain_chart, unmet_chart, capacity_chart),
+    "forecast": (scores_chart, fan_chart),
 }
 
 

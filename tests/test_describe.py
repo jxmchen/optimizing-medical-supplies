@@ -72,14 +72,22 @@ def test_strain_is_missing_where_capacity_is_zero() -> None:
 def test_the_report_draws_every_chart_in_both_themes(
     described: store.Results, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    assert cli.main(["forecast"]) == 0
     assert cli.main(["report", "--out", str(tmp_path)]) == 0
     names = sorted(p.name for p in (tmp_path / "figures").iterdir())
     assert names == sorted(
         f"{stem}{suffix}.png"
-        for stem in ("statewide", "strain", "unmet", "capacity")
+        for stem in (
+            "statewide",
+            "strain",
+            "unmet",
+            "capacity",
+            "forecast-scores",
+            "forecast-fan",
+        )
         for suffix in ("", "-dark")
     )
-    assert "8 figures" in capsys.readouterr().out
+    assert "12 figures" in capsys.readouterr().out
 
 
 def _hand_built() -> tuple[pl.DataFrame, pl.DataFrame, config.Config]:

@@ -12,8 +12,11 @@ import json
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
-from . import config, describe, store, tracking
+import polars as pl
+
+from . import capacity, config, describe, forecast, store, tracking
 from .data import DataError, checks, download, tidy
 from .data.sources import SOURCES
 
@@ -117,8 +120,102 @@ def _cmd_report(cfg: config.Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _forecast_totals(scored: pl.DataFrame, lead: int) -> pl.DataFrame:
+    return (
+        scored.filter(pl.col("lead_days") == lead)
+        .group_by("period", "model")
+        .agg(
+            pl.col("crps").sum(),
+            pl.col("cover50").mean(),
+            pl.col("cover90").mean(),
+            pl.col("cover90_patients").mean(),
+        )
+        .sort("period", "crps")
+    )
+
+
+def _cmd_forecast(cfg: config.Config, _: argparse.Namespace) -> int:
+    with tracking.track("forecast", cfg) as run:
+        data = _data(cfg, run)
+        p = forecast.panel(data.tables["daily"], data.tables["counties"])
+        lead = cfg.allocate.lead_days
+        first_dev = forecast.dev_decisions(cfg)[0]
+        first_test = capacity.windows(cfg)[0].decisions[0]
+        tables, scores, fans = [], [], []
+        facts: dict[str, Any] = {}
+        for days in (lead, *cfg.allocate.lead_days_alt):
+            fc = forecast.make(p, cfg, days)
+            tables.append(forecast.table(fc))
+            scores.append(forecast.score(fc, cfg))
+            if days == lead:
+                primary = capacity.windows(cfg)[0].decisions
+                fans = [forecast.fan(fc, cfg, m, primary) for m in forecast.MODELS]
+            facts[f"lead_{days}"] = {
+                "origins": len(fc.origins),
+                "capped_forecasts": fc.capped,
+                "unconverged_glm_fits": fc.unconverged,
+                "pool": {
+                    m: [len(forecast.pool(fc, cfg, m, d)) for d in (first_dev, first_test)]
+                    for m in forecast.MODELS
+                },
+            }
+        scored = pl.concat(scores)
+        chosen = forecast.choose(scored, lead)
+        totals = _forecast_totals(scored, lead)
+        # Sensitivity, added after scoring and not used for the choice: development
+        # dates on which every model had at least 35 past origins (deviation 1's bar).
+        full = scored.filter(pl.col("period") == "development").group_by("lead_days", "decision")
+        dates = full.agg(pl.col("pool").min().alias("smallest")).filter(pl.col("smallest") >= 35)
+        common = _forecast_totals(
+            scored.join(dates.select("lead_days", "decision"), on=["lead_days", "decision"]),
+            lead,
+        )
+        facts["chosen"] = chosen
+        facts["totals"] = totals.to_dicts()
+        facts["development_common_pool"] = {
+            "dates": dates.filter(pl.col("lead_days") == lead).height,
+            "totals": common.to_dicts(),
+            "would_choose": forecast.choose(scored.join(dates.select("lead_days", "decision"),
+                                                        on=["lead_days", "decision"]), lead),
+        }  # fmt: skip
+        path = store.save(
+            "forecast",
+            cfg,
+            {
+                "forecasts": pl.concat(tables),
+                "scores": scored,
+                "totals": totals,
+                "fan": pl.concat(fans),
+            },
+            facts,
+            inputs=run.inputs,
+        )
+        run.output(path)
+        run.log(chosen=chosen)
+    print(f"model chosen on development CRPS (lead {lead}): {chosen}")
+    for row in totals.iter_rows(named=True):
+        print(
+            f"  {row['period']:<12} {row['model']:<12} CRPS {row['crps']:>10,.0f}   "
+            f"cover 50% {row['cover50']:.2f}  90% {row['cover90']:.2f}  "
+            f"90% by patients {row['cover90_patients']:.2f}"
+        )
+    sens = facts["development_common_pool"]
+    print(
+        f"  sensitivity: on the {sens['dates']} development dates where every model had 35+ "
+        f"past origins, the lowest CRPS is {sens['would_choose']} (not used for the choice)"
+    )
+    for days in (lead, *cfg.allocate.lead_days_alt):
+        f = facts[f"lead_{days}"]
+        print(
+            f"  lead {days}: pools at {first_dev} / {first_test}: {f['pool']}; "
+            f"capped forecasts {f['capped_forecasts']}; unconverged GLM fits "
+            f"{f['unconverged_glm_fits']}"
+        )
+    return 0
+
+
 # Stages run by `medsupply all`, in order. (`download` is separate: it needs the network.)
-PIPELINE: tuple[str, ...] = ("data", "describe", "report")
+PIPELINE: tuple[str, ...] = ("data", "describe", "forecast", "report")
 
 
 def _cmd_all(cfg: config.Config, args: argparse.Namespace) -> int:
@@ -135,6 +232,7 @@ STAGES: dict[str, tuple[Command, str]] = {
     "download": (_cmd_download, "fetch the public data into data/raw/ and check checksums"),
     "data": (_cmd_data, "tidy daily county tables and check them"),
     "describe": (_cmd_describe, "ICU demand against normal capacity, statewide and by county"),
+    "forecast": (_cmd_forecast, "forecasts, scenarios from past errors, CRPS, model choice"),
     "report": (_cmd_report, "figures (light and dark) under docs/"),
     "all": (_cmd_all, "run every stage in order"),
 }
