@@ -38,6 +38,9 @@ ignore = ["N803", "N806"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
+"notebooks/**" = ["E501", "S101"]
+# the notebook's cells are long strings
+"scripts/build_notebook.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.13"
@@ -55,7 +58,10 @@ addopts = "-q --strict-markers"
 
 [dependency-groups]
 dev = [
+    "ipykernel>=7.4.0",
     "mypy>=2.5.0",
+    "nbclient>=0.11.0",
+    "nbformat>=5.11.1",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
 ]

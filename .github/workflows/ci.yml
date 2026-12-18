@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Format
+        run: uv run ruff format --check .
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Types
+        run: uv run mypy
+
+      # Offline. Includes a smoke run of every stage (data -> report) on a small
+      # synthetic copy of the raw files; checks that every README number is in the
+      # committed docs/results.md; and checks the committed notebook's structure
+      # against scripts/build_notebook.py. The notebook isn't re-executed and the
+      # real data isn't fetched: the HCAI bed register is a live snapshot, so its
+      # pinned checksum stops matching whenever the register is updated.
+      - name: Tests
+        run: uv run pytest
+
+      - name: Committed docs and notebook untouched by the tests
+        run: |
+          git diff --exit-code -- docs notebooks README.md
+          test -z "$(git status --porcelain -- docs notebooks)"

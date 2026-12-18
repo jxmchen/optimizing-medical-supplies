@@ -227,7 +227,7 @@ def compare(out: pl.DataFrame, cfg: config.Config) -> tuple[list[dict[str, Any]]
         "weeks_tied": int((d == 0).sum()),
         "weeks_scenarios_higher": int((d > 0).sum()),
         # both 2020 variants saturate every cap, so the tie rule alone places their units
-        "d_lit_equals_d_cal": bool(np.array_equal(w["d_lit"], w["d_cal"])),
+        "d_lit_equals_d_cal": bool(np.array_equal(w["d_lit"], w["d_cal"]) and w["d_lit"].sum() > 0),
         "gap_closed": (totals[best] - totals["scenarios"]) / room if room > 0 else None,
         "gap_closed_glm": (totals[best] - totals["scenarios_glm"]) / room if room > 0 else None,
         "idle_share_of_point_gap": (

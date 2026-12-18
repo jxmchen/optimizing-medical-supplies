@@ -110,13 +110,14 @@ def _cmd_describe(cfg: config.Config, _: argparse.Namespace) -> int:
 
 
 def _cmd_report(cfg: config.Config, args: argparse.Namespace) -> int:
-    from .report import figures
+    from .report import figures, results
 
     out = args.out if getattr(args, "out", None) else config.DOCS_DIR
     inputs = download.checksums()
     saved = {name: store.load(name, cfg, inputs=inputs) for name in figures.CHARTS}
     paths = figures.draw_all(saved, out / "figures")
-    print(f"{len(paths)} figures -> {out / 'figures'}")
+    (out / "results.md").write_text(results.render(saved, cfg), encoding="utf-8")
+    print(f"{len(paths)} figures -> {out / 'figures'}; results -> {out / 'results.md'}")
     return 0
 
 

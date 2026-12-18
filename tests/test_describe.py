@@ -94,6 +94,9 @@ def test_the_report_draws_every_chart_in_both_themes(
         for suffix in ("", "-dark")
     )
     assert "20 figures" in capsys.readouterr().out
+    text = (tmp_path / "results.md").read_text()
+    assert "do not edit by hand" in text
+    assert "H1" in text
 
 
 def _hand_built() -> tuple[pl.DataFrame, pl.DataFrame, config.Config]:
