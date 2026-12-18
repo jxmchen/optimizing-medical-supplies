@@ -6,10 +6,10 @@ seed = 2020
 
 [periods]
 # Models are developed and chosen only on data up to dev_end.
-dev_start = "2020-04-01"
+dev_start = "2020-05-01"
 dev_end = "2020-10-31"
 # First development decision date on which forecast models are scored.
-dev_score_start = "2020-06-01"
+dev_score_start = "2020-07-06"
 # Weekly decision dates (Mondays). The primary test is the winter 2020-21 wave;
 # the two secondary tests are the Delta (summer 2021) and Omicron waves.
 primary_start = "2020-11-02"

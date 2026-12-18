@@ -9,6 +9,6 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 # generated data, results and run records (rebuilt by `uv run medsupply all`)
-data/
+/data/
 # Secrets
 .env

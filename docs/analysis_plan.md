@@ -48,7 +48,7 @@ For county *i* on day *d*:
 
 | Period | Dates | Role |
 |---|---|---|
-| Development | Data from 2020-04-01 to 2020-10-31. Decision dates are Mondays from `dev_score_start` (2020-06-01) to 2020-10-26. | Build features and choose the forecast model. Includes the summer 2020 wave. |
+| Development | Data from 2020-05-01 to 2020-10-31. Decision dates are Mondays from `dev_score_start` (2020-07-06) to 2020-10-26 (17 dates). See deviation 1. | Build features and choose the forecast model. Includes the summer 2020 wave. |
 | **Primary test** | Decisions 2020-11-02 to 2021-02-22 (17 weeks) | The winter 2020–21 wave. The verdict is decided here. |
 | Secondary test 1 | 2021-07-12 to 2021-09-27 (12 weeks) | The Delta wave |
 | Secondary test 2 | 2021-12-13 to 2022-02-14 (10 weeks) | The Omicron wave |
@@ -74,7 +74,7 @@ The choice of forecast model is frozen at the end of development. During the tes
 - The *error pool* for a decision on date *t* holds every forecast origin whose full horizon (8 to 14 days ahead) had been observed by *t*'s last observed date. It is an expanding window, and in the test windows it includes errors from earlier windows, since by then they are past data.
 - A scenario takes one origin's **whole error matrix**: counties × horizons on the `log1p` scale, added to the current forecast and transformed back. So counties and days move together, as they did in reality.
 - `forecast.scenarios` (500) origins are drawn with replacement.
-- The pool size is reported for every decision. At the first development decision date, about 30 origins are available; by the primary test, about 190.
+- The pool size is reported for every decision. At the first development decision date, 39 origins are available; by the primary test, 158. The exact convention is in deviation 2.
 - If the summer errors understate the winter spread, scenario coverage in the test shows it, and it is reported.
 
 **Choosing the model:**
@@ -166,4 +166,25 @@ The death figure is shown only as a range:
 
 ## Deviations
 
-*None yet.*
+1. **Development starts on 2020-05-01, not 2020-04-01, and scoring on 2020-07-06, not 2020-06-01.**
+   - *Changed:* 2026-12-17, in step 2 (the data layer), before any model was fit or any outcome was looked at.
+   - *Why:*
+     - The data checks found that Sutter County's ICU fields are blank from 2020-04-02 to 2020-04-23, except 2020-04-05. It reported zeros on 2020-03-29 to 04-01, and every day from 04-24.
+     - Every forecast origin needs a complete county set over its 14 days of history. With development starting on 2020-04-01, the fatal check "no missing ICU patient counts from the development start" fails.
+     - Two alternatives were rejected. Reading Sutter's blank days as 0 (it has no licensed ICU beds and reports 0 almost every day) would invent data. Dropping Sutter would change the county set.
+   - *New scoring date:* scoring starts on the first Monday whose error pool, at the primary lead, has at least 35 origins. That is 2020-07-06, with 39 origins; 2020-06-29 would have had 32. The threshold of 35 was set on the same day, with no results, to keep the pool comfortably above the original plan's "about 30".
+   - *Effect:* the primary test starts with 158 origins. There are 17 development decision dates, still including the summer 2020 wave.
+   - *What didn't change:* the test windows.
+2. **Clarifications, made in step 2 before any model was fit.** They pin down details the plan left open.
+   - *Origins and the pool:*
+     - An origin *o* uses data from *o − 13* to *o* (14 days), so the first origin is `dev_start + 13` (2020-05-14).
+     - For a decision on date *t* with lead L, an origin is in the pool if `o + L + hold_days − 1 + report_lag_days ≤ t − report_lag_days`. That is, its last horizon had been observed by *t*'s last observed date.
+     - At lead 7, the pool holds 39 origins on 2020-07-06 and 158 on 2020-11-02. At lead 14 (horizons 15 to 21) it holds 32 and 151.
+   - *Case features:* counts over 7 and 14 days are differences of the cumulative count, floored at 0. They are not sums of daily new cases. The NYT file has 379 county-days where the running total falls, so daily new cases are clipped at 0, and summing them would overcount.
+   - *Capacity when available beds are missing:*
+     - `C_i` is the median over baseline days on which both COVID ICU patients and available beds were reported.
+     - For the primary `baseline_days` (56), every county reports both on every baseline day of every window. This is a fatal check.
+     - In the 112-day sensitivity baseline for the primary window, 63 county-days in counties without ICUs lack available beds, and those days are skipped.
+   - *Licensed ICU beds (HCAI):*
+     - The register is a live, present-day snapshot (2026-12-17). Its sensitivity analysis compares 2020–22 demand with today's licensing, not 2020's, and it can't be re-downloaded once the register changes.
+     - "Licensed ICU" counts the intensive-care and coronary-care bed types. Pediatric intensive care, burn and acute respiratory care are left out, although CDPH's available-bed counts may include some of them.

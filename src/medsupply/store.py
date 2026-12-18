@@ -123,13 +123,15 @@ def load(
     stage: str,
     cfg: config.Config,
     *,
+    inputs: dict[str, str] | None,
     check: bool = True,
-    inputs: dict[str, str] | None = None,
 ) -> Results:
     """Saved results, refused if stale.
 
-    With `inputs` (name -> checksum of the data as it is now), results made from
-    other data are refused too, so a re-download marks them stale.
+    `inputs` (name -> checksum of the data as it is now, from
+    `data.download.checksums()`) is required, so no caller can forget it: results
+    made from other data are refused, so a re-download marks them stale. Pass
+    None only for a stage that reads no data files.
     """
     path = results_dir(stage)
     _recover(path)

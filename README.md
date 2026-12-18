@@ -10,5 +10,8 @@ The plan, written before any results, is in [`docs/analysis_plan.md`](docs/analy
 
 ```bash
 uv sync
-uv run medsupply config
+uv run medsupply download   # about 140 MB of public data into data/raw/, checksums verified
+uv run medsupply data       # tidy daily county tables and the data checks
 ```
+
+Nothing under `data/` is committed. Every file is fetched from its publisher and checked against a pinned SHA-256 (see `src/medsupply/data/sources.py`).
