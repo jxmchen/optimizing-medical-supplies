@@ -34,6 +34,7 @@ class Panel:
     demand: Array  # (counties, days); NaN where missing
     cases: Array  # cumulative cases
     population: Array  # (counties,)
+    demand_column: str = "demand"  # "demand_confirmed" for the confirmed-only analysis
 
     @property
     def days(self) -> int:
@@ -74,6 +75,7 @@ def panel(daily: pl.DataFrame, counties: pl.DataFrame, demand: str = "demand") -
         full[demand].cast(pl.Float64).fill_null(np.nan).to_numpy().reshape(shape),
         full["cases"].cast(pl.Float64).fill_null(np.nan).to_numpy().reshape(shape),
         pop,
+        demand,
     )
 
 

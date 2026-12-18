@@ -479,11 +479,80 @@ def fan_chart(fc: Results, out_dir: Path, theme: Theme) -> Path:
         return _save(fig, out_dir, "forecast-fan", theme)
 
 
+SHOWN_POLICIES = ("census", "excess", "d_cal", "scenarios", "scenarios_glm", "oracle")
+SHORT = {
+    "census": "(c) census",
+    "excess": "(c\u2032) excess",
+    "d_cal": "(d-cal) 2020",
+    "scenarios": "(f) scenarios",
+    "scenarios_glm": "(f-glm) post hoc",
+    "oracle": "(g) oracle",
+}
+
+
+def placements_chart(alloc: Results, out_dir: Path, theme: Theme, top: int = 13) -> Path:
+    """Unit-weeks per county over the primary window, for the main policies.
+    Every column adds up to K x weeks: the counties shown, the rest, and units not placed."""
+    pl_ = alloc.tables["placements"].filter(pl.col("window") == "primary")
+    k = alloc.facts["primary"]["k"]
+    weeks = pl_["decision"].n_unique()
+    shown = pl_.filter(pl.col("policy").is_in(SHOWN_POLICIES))
+    totals = shown.group_by("policy", "county").agg(pl.col("units").sum())
+    order = (
+        totals.group_by("county")
+        .agg(pl.col("units").sum())
+        .sort(["units", "county"], descending=[True, False])["county"]
+        .head(top)
+        .to_list()
+    )
+    idle = shown.group_by("policy", "decision").agg(pl.col("unplaced").first())
+    idle_by = dict(idle.group_by("policy").agg(pl.col("unplaced").sum()).iter_rows())
+    rows = [*order, "other counties", "not placed"]
+    grid = np.zeros((len(rows), len(SHOWN_POLICIES)))
+    for j, policy in enumerate(SHOWN_POLICIES):
+        got = dict(totals.filter(pl.col("policy") == policy).select("county", "units").iter_rows())
+        grid[:top, j] = [got.get(c, 0) for c in order]
+        grid[top, j] = sum(v for c, v in got.items() if c not in order)
+        grid[top + 1, j] = idle_by[policy]
+    if not np.allclose(grid.sum(axis=0), k * weeks):
+        raise ValueError("placements do not add up to K x weeks")
+    cmap = LinearSegmentedColormap.from_list(f"units-{theme.name}", [theme.surface, theme.blue])
+    colored = grid.copy()
+    colored[top:] = 0  # the summary rows carry numbers only
+    with _figure(theme, width=8.0, height=6.0) as (fig, ax):
+        # scale by the largest cell outside (d), whose single county would wash out the rest
+        others = [j for j, p in enumerate(SHOWN_POLICIES) if not p.startswith("d_")]
+        vmax = float(grid[:top, others].max())
+        ax.imshow(np.minimum(colored, vmax), aspect="auto", cmap=cmap, vmin=0, vmax=vmax)
+        ax.axhline(top - 0.5, color=theme.baseline, linewidth=1)
+        for (i, j), v in np.ndenumerate(grid):
+            light = i < top and v > vmax * 0.55
+            color = theme.surface if light else theme.text_secondary
+            ax.text(j, i, f"{v:,.0f}" if v else "\u00b7", ha="center", va="center",
+                    fontsize=8, color=color)  # fmt: skip
+        ax.set_xticks(range(len(SHOWN_POLICIES)), [SHORT[p] for p in SHOWN_POLICIES], fontsize=8.5)
+        ax.set_yticks(range(len(rows)), rows)
+        for label in ax.get_yticklabels()[top:]:
+            label.set_style("italic")
+        for side in ("left", "bottom", "top"):
+            ax.spines[side].set_visible(False)
+        _title(
+            fig,
+            ax,
+            theme,
+            f"Winter 2020\u201321: where each policy put its {k} units",
+            f"Unit-weeks over {weeks} weekly decisions; each column adds up to "
+            f"{k * weeks:,}. The oracle saw the future.",
+        )
+        return _save(fig, out_dir, "placements", theme)
+
+
 Chart = Callable[[Results, Path, Theme], Path]
 
 CHARTS: dict[str, tuple[Chart, ...]] = {
     "describe": (statewide_chart, strain_chart, unmet_chart, capacity_chart),
     "forecast": (scores_chart, fan_chart),
+    "allocate": (placements_chart,),
 }
 
 

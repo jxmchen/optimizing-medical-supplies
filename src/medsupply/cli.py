@@ -16,7 +16,7 @@ from typing import Any
 
 import polars as pl
 
-from . import capacity, config, describe, forecast, store, tracking
+from . import allocate, capacity, config, describe, forecast, store, tracking
 from .data import DataError, checks, download, tidy
 from .data.sources import SOURCES
 
@@ -214,8 +214,77 @@ def _cmd_forecast(cfg: config.Config, _: argparse.Namespace) -> int:
     return 0
 
 
+def _context(
+    cfg: config.Config, data: store.Results, fc: store.Results, lead: int
+) -> tuple[allocate.Context, Any]:
+    """Panel, forecasts at one lead and the inputs every policy needs; SVI in panel order."""
+    p = forecast.panel(data.tables["daily"], data.tables["counties"])
+    by_name = data.tables["counties"].select("county", "svi")
+    ordered = pl.DataFrame({"county": p.counties}).join(by_name, on="county", how="left")
+    ctx = allocate.Context(
+        p,
+        cfg,
+        forecast.from_table(fc.tables["forecasts"], lead),
+        fc.facts["chosen"],
+        allocate.calibrated_share(p, cfg),
+    )
+    return ctx, ordered["svi"].to_numpy()
+
+
+def _cmd_allocate(cfg: config.Config, _: argparse.Namespace) -> int:
+    with tracking.track("allocate", cfg) as run:
+        data = _data(cfg, run)
+        fc = store.load("forecast", cfg, inputs=run.inputs)
+        lead = cfg.allocate.lead_days
+        ctx, svi = _context(cfg, data, fc, lead)
+        frames: list[pl.DataFrame] = []
+        facts: dict[str, Any] = {"chosen": ctx.chosen, "d_cal_share": ctx.d_cal_share}
+        for w in capacity.windows(cfg, lead_days=lead):
+            s = allocate.setting(
+                ctx.panel,
+                data.tables["daily"],
+                w,
+                cfg,
+                k_share=cfg.allocate.primary_k_share,
+                svi=svi,
+            )
+            placed = allocate.place_window(s, ctx)
+            frames.append(placed)
+            # the oracle's idle units would hint at the outcome: left out until step 6
+            per = (
+                placed.filter(pl.col("policy") != "oracle")
+                .group_by("policy", "decision")
+                .agg(pl.col("unplaced").first(), (pl.col("units") > 0).sum().alias("counties"))
+            )
+            facts[w.name] = {
+                "k": s.k,
+                "unplaced": dict(per.group_by("policy").agg(pl.col("unplaced").sum()).iter_rows()),
+                "counties_used": dict(
+                    per.group_by("policy").agg(pl.col("counties").mean()).iter_rows()
+                ),
+            }
+        placements = pl.concat(frames)
+        path = store.save("allocate", cfg, {"placements": placements}, facts, inputs=run.inputs)
+        run.output(path)
+    print(
+        f"policy (f) uses {ctx.chosen} scenarios; (d-cal) ICU share of 14-day cases "
+        f"{ctx.d_cal_share:.4f} (d-lit uses {cfg.allocate.ventilated_share_2020})"
+    )
+    for w in capacity.windows(cfg):
+        f = facts[w.name]
+        print(f"{w.name}: K = {f['k']}; counties used per week / units left unplaced")
+        for policy in (*allocate.POLICIES, *allocate.POST_HOC):
+            if policy == "oracle":
+                continue
+            print(
+                f"  {allocate.LABELS[policy]:<46} {f['counties_used'][policy]:>5.1f}"
+                f"   {f['unplaced'][policy]:>6,}"
+            )
+    return 0
+
+
 # Stages run by `medsupply all`, in order. (`download` is separate: it needs the network.)
-PIPELINE: tuple[str, ...] = ("data", "describe", "forecast", "report")
+PIPELINE: tuple[str, ...] = ("data", "describe", "forecast", "allocate", "report")
 
 
 def _cmd_all(cfg: config.Config, args: argparse.Namespace) -> int:
@@ -233,6 +302,7 @@ STAGES: dict[str, tuple[Command, str]] = {
     "data": (_cmd_data, "tidy daily county tables and check them"),
     "describe": (_cmd_describe, "ICU demand against normal capacity, statewide and by county"),
     "forecast": (_cmd_forecast, "forecasts, scenarios from past errors, CRPS, model choice"),
+    "allocate": (_cmd_allocate, "weekly placements of K units under every policy"),
     "report": (_cmd_report, "figures (light and dark) under docs/"),
     "all": (_cmd_all, "run every stage in order"),
 }
