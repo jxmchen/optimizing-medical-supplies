@@ -547,12 +547,159 @@ def placements_chart(alloc: Results, out_dir: Path, theme: Theme, top: int = 13)
         return _save(fig, out_dir, "placements", theme)
 
 
+# --- the backtest ---------------------------------------------------------------------
+
+OUTCOME_POLICIES = (
+    "none", "population", "cases", "census", "excess", "d_lit", "d_cal",
+    "point", "scenarios", "scenarios_glm", "oracle",
+)  # fmt: skip
+OUTCOME_SHORT = {
+    "none": "no surge units",
+    "population": "(a) population",
+    "cases": "(b) cases",
+    "census": "(c) ICU census",
+    "excess": "(c\u2032) current excess",
+    "d_lit": "(d-lit) 2020, 0.15",
+    "d_cal": "(d-cal) 2020, calibrated",
+    "point": "(e) point forecast",
+    "scenarios": "(f) scenarios",
+    "scenarios_glm": "(f-glm) GLM, post hoc",
+    "oracle": "(g) oracle",
+}
+
+
+def outcomes_chart(bt: Results, out_dir: Path, theme: Theme) -> Path:
+    """Total unmet ICU patient-days by policy, one panel per test window."""
+    names = [w for w in WINDOW_NAMES if w in bt.facts["primary"]]
+    h = bt.facts["primary"]["primary"]
+    with _figure(theme, width=11.0, height=4.8, ncols=len(names)) as (fig, axes):
+        y = np.arange(len(OUTCOME_POLICIES))[::-1]
+        for ax, w in zip(axes, names, strict=True):
+            f = bt.facts["primary"][w]
+            t = f["totals"]
+            vals = [t[p] for p in OUTCOME_POLICIES]
+            colors = []
+            for p in OUTCOME_POLICIES:
+                if p == "scenarios":
+                    colors.append(theme.blue)
+                elif p == f["best_simple"]:
+                    colors.append(theme.orange)
+                else:
+                    colors.append(theme.reference)
+            ax.grid(axis="x", color=theme.grid, linewidth=0.8)
+            bars = ax.barh(y, vals, color=colors, height=0.68, edgecolor=theme.surface,
+                           linewidth=2)  # fmt: skip
+            post = OUTCOME_POLICIES.index("scenarios_glm")
+            bars[post].set_facecolor(theme.surface)
+            bars[post].set_edgecolor(theme.blue)
+            bars[post].set_hatch("////")
+            for yi, v in zip(y, vals, strict=True):
+                _label(ax, theme, f"{v:,.0f}", (v, yi), fontsize=8, color=theme.text_secondary,
+                       xytext=(3, 0))  # fmt: skip
+            ax.set_xlim(0, max(*vals, 1.0) * 1.28)
+            ax.xaxis.set_major_formatter(FuncFormatter(_thousands))
+            ax.tick_params(axis="x", labelsize=8)
+            ax.set_yticks(y, [OUTCOME_SHORT[p] for p in OUTCOME_POLICIES] if ax is axes[0]
+                          else [""] * len(y))  # fmt: skip
+            ax.set_xlabel(f"{WINDOW_NAMES[w]}, K = {f['k']}", fontsize=9)
+        axes[0].set_title(" ", pad=34)
+        for ax in axes[1:]:
+            ax.set_title(" ", pad=34)
+        _title(
+            fig,
+            axes[0],
+            theme,
+            f"Winter 2020\u201321: (f) minus the best simple rule = {h['estimate']:+,.0f} "
+            f"patient-days (95% interval {h['lo']:+,.0f} to {h['hi']:+,.0f})",
+            "Unmet ICU patient-days. Blue: (f); orange: best simple rule; hatched: post hoc."
+            + (
+                " (d-lit) = (d-cal): all units to the largest projected shortfall."
+                if all(bt.facts["primary"][w]["d_lit_equals_d_cal"] for w in names)
+                else ""
+            ),
+        )
+        return _save(fig, out_dir, "outcomes", theme)
+
+
+def h1_chart(bt: Results, out_dir: Path, theme: Theme) -> Path:
+    """Week by week in the primary window: (f) minus the best simple rule."""
+    h = bt.facts["primary"]["primary"]
+    best = h["best_simple"]
+    out = bt.tables["outcomes"].filter(
+        (pl.col("run") == "primary") & (pl.col("window") == "primary")
+    )
+    wide = (
+        out.filter(pl.col("policy").is_in(["scenarios", best]))
+        .pivot(on="policy", index="decision", values="unmet")
+        .sort("decision")
+    )
+    d = (wide["scenarios"] - wide[best]).to_numpy()
+    days = [_datenum(x) for x in wide["decision"].to_list()]
+    verdict = "H1 holds" if h["interval_below_zero"] else "H1 is not supported"
+    with _figure(theme, height=3.9) as (fig, ax):
+        ax.grid(axis="y", color=theme.grid, linewidth=0.8)
+        colors = [theme.blue if v < 0 else theme.orange for v in d]
+        ax.bar(days, d, width=5.0, color=colors, edgecolor=theme.surface, linewidth=2)
+        ax.axhline(0, color=theme.baseline, linewidth=1)
+        ax.xaxis_date()
+        _dates(ax, (11, 12, 1, 2), "%b %Y")
+        ax.yaxis.set_major_formatter(FuncFormatter(_thousands))
+        ax.set_ylabel(f"(f) minus {OUTCOME_SHORT[best]}, patient-days")
+        _title(
+            fig,
+            ax,
+            theme,
+            f"{verdict}: (f) minus the best simple rule = {h['estimate']:+,.0f} "
+            f"(95% interval {h['lo']:+,.0f} to {h['hi']:+,.0f})",
+            f"Of {h['weeks']} weekly decisions, (f) was lower in {h['weeks_scenarios_lower']} "
+            f"(blue), tied in {h['weeks_tied']}, higher in {h['weeks_scenarios_higher']} "
+            f"(orange). Sign-flip p = {h['sign_flip_p_one_sided']:.3f}, one-sided.",
+        )
+        return _save(fig, out_dir, "h1-weekly", theme)
+
+
+def sensitivity_chart(bt: Results, out_dir: Path, theme: Theme) -> Path:
+    """(f) minus the best simple rule in every run, as a share of the best rule's total."""
+    runs = bt.tables["settings"]["run"].unique(maintain_order=True).to_list()  # primary first
+    names = [w for w in WINDOW_NAMES if w in bt.facts["primary"]]
+    with _figure(theme, width=11.0, height=4.6, ncols=len(names)) as (fig, axes):
+        y = np.arange(len(runs))[::-1]
+        for ax, w in zip(axes, names, strict=True):
+            ax.grid(axis="x", color=theme.grid, linewidth=0.8)
+            ax.axvline(0, color=theme.baseline, linewidth=1)
+            ax.axhline(y[0] - 0.5, color=theme.grid, linewidth=1)  # the primary run, then the rest
+            for yi, r in zip(y, runs, strict=True):
+                f = bt.facts[r][w]
+                base = f["totals"][f["best_simple"]]
+                if base <= 0:
+                    continue
+                est, lo, hi = (100 * f[k] / base for k in ("estimate", "lo", "hi"))
+                color = theme.blue if f["hi"] < 0 else theme.reference
+                ax.plot([lo, hi], [yi, yi], color=color, linewidth=2, solid_capstyle="round")
+                ax.scatter([est], [yi], s=64 if r == "primary" else 44, color=color,
+                           edgecolor=theme.surface, linewidth=1.5, zorder=3)  # fmt: skip
+            ax.set_yticks(y, runs if ax is axes[0] else [""] * len(y))
+            ax.set_xlabel(f"{WINDOW_NAMES[w]}: % of the best simple rule", fontsize=9)
+            ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: minus(f"{v:.0f}%")))
+            ax.set_title(" ", pad=34)
+        _title(
+            fig,
+            axes[0],
+            theme,
+            "(f) minus the best simple rule, in every sensitivity run",
+            "Dot: estimate; line: 95% block-bootstrap interval; blue where it is all below 0. "
+            "Each run changes one setting; \u03bb runs compare unweighted totals.",
+        )
+        return _save(fig, out_dir, "sensitivity", theme)
+
+
 Chart = Callable[[Results, Path, Theme], Path]
 
 CHARTS: dict[str, tuple[Chart, ...]] = {
     "describe": (statewide_chart, strain_chart, unmet_chart, capacity_chart),
     "forecast": (scores_chart, fan_chart),
     "allocate": (placements_chart,),
+    "backtest": (outcomes_chart, h1_chart, sensitivity_chart),
 }
 
 

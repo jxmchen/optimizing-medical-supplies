@@ -74,6 +74,7 @@ def test_the_report_draws_every_chart_in_both_themes(
 ) -> None:
     assert cli.main(["forecast"]) == 0
     assert cli.main(["allocate"]) == 0
+    assert cli.main(["backtest"]) == 0
     assert cli.main(["report", "--out", str(tmp_path)]) == 0
     names = sorted(p.name for p in (tmp_path / "figures").iterdir())
     assert names == sorted(
@@ -86,10 +87,13 @@ def test_the_report_draws_every_chart_in_both_themes(
             "forecast-scores",
             "forecast-fan",
             "placements",
+            "outcomes",
+            "h1-weekly",
+            "sensitivity",
         )
         for suffix in ("", "-dark")
     )
-    assert "14 figures" in capsys.readouterr().out
+    assert "20 figures" in capsys.readouterr().out
 
 
 def _hand_built() -> tuple[pl.DataFrame, pl.DataFrame, config.Config]:

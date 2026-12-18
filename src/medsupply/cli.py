@@ -16,7 +16,7 @@ from typing import Any
 
 import polars as pl
 
-from . import allocate, capacity, config, describe, forecast, store, tracking
+from . import allocate, backtest, capacity, config, describe, forecast, store, tracking
 from .data import DataError, checks, download, tidy
 from .data.sources import SOURCES
 
@@ -283,8 +283,123 @@ def _cmd_allocate(cfg: config.Config, _: argparse.Namespace) -> int:
     return 0
 
 
+def _backtest_contexts(
+    cfg: config.Config, data: store.Results, fc: store.Results, run: backtest.Run,
+    cache: dict[tuple[int, str], allocate.Context],
+) -> allocate.Context:  # fmt: skip
+    """The policies' inputs for a run's lead and demand; confirmed-only forecasts are made here."""
+    key = (run.lead_days, run.demand)
+    if key not in cache:
+        if run.demand == "demand":
+            cache[key], _ = _context(cfg, data, fc, run.lead_days)
+        else:
+            p = forecast.panel(data.tables["daily"], data.tables["counties"], run.demand)
+            cache[key] = allocate.Context(
+                p,
+                cfg,
+                forecast.make(p, cfg, run.lead_days),
+                fc.facts["chosen"],  # the model stays the one chosen in development
+                allocate.calibrated_share(p, cfg),
+            )
+    return cache[key]
+
+
+def _cmd_backtest(cfg: config.Config, _: argparse.Namespace) -> int:
+    with tracking.track("backtest", cfg) as run:
+        data = _data(cfg, run)
+        fc = store.load("forecast", cfg, inputs=run.inputs)
+        saved = store.load("allocate", cfg, inputs=run.inputs).tables["placements"]
+        daily, counties = data.tables["daily"], data.tables["counties"]
+        svi = _context(cfg, data, fc, cfg.allocate.lead_days)[1]
+        cache: dict[tuple[int, str], allocate.Context] = {}
+        outs, comps, settings = [], [], []
+        facts: dict[str, Any] = {}
+        for r in backtest.runs(cfg):
+            ctx = _backtest_contexts(cfg, data, fc, r, cache)
+            facts[r.name] = {}
+            for w in capacity.windows(cfg, lead_days=r.lead_days):
+                normal = (
+                    backtest.licensed_capacity(daily, counties, w, cfg, ctx.panel.counties)
+                    if r.licensed
+                    else None
+                )
+                s = allocate.setting(
+                    ctx.panel, daily, w, cfg, k_share=r.k_share, svi=svi,
+                    equity_lambda=r.equity_lambda, baseline_days=r.baseline_days, normal=normal,
+                )  # fmt: skip
+                if r.name == "primary":  # score exactly what the allocate stage saved
+                    placed = saved.filter(pl.col("window") == w.name)
+                else:
+                    placed = allocate.place_window(s, ctx)
+                out = backtest.outcomes(backtest.with_references(placed, s, ctx), s, ctx, svi)
+                rows, summary = backtest.compare(out, cfg)
+                outs.append(out.with_columns(pl.lit(r.name).alias("run")))
+                comps.append(
+                    pl.DataFrame(rows).with_columns(
+                        pl.lit(r.name).alias("run"), pl.lit(w.name).alias("window")
+                    )
+                )
+                settings.append(
+                    {"run": r.name, "window": w.name, "k": s.k, "capacity": float(s.normal.sum())}
+                )
+                facts[r.name][w.name] = {"k": s.k, **summary}
+        h1 = facts["primary"]["primary"]
+        facts["h1"] = {
+            "holds": h1["interval_below_zero"],
+            **{k: h1[k] for k in ("best_simple", "estimate", "lo", "hi")},
+        }
+        path = store.save(
+            "backtest",
+            cfg,
+            {
+                "outcomes": pl.concat(outs),
+                "comparisons": pl.concat(comps),
+                "settings": pl.DataFrame(settings),
+            },
+            facts,
+            inputs=run.inputs,
+        )
+        run.output(path)
+        run.log(h1_holds=h1["interval_below_zero"], h1_estimate=h1["estimate"])
+    _print_backtest(cfg, facts)
+    return 0
+
+
+def _print_backtest(cfg: config.Config, facts: dict[str, Any]) -> None:
+    h = facts["primary"]["primary"]
+    verdict = "HOLDS" if h["interval_below_zero"] else "is NOT supported"
+    print(
+        f"H1 {verdict}: (f) minus the best simple rule ({allocate.LABELS[h['best_simple']]}) "
+        f"= {h['estimate']:+,.0f} unmet ICU patient-days, 95% interval "
+        f"[{h['lo']:+,.0f}, {h['hi']:+,.0f}]; of {h['weeks']} weeks (f) was lower in "
+        f"{h['weeks_scenarios_lower']}, tied in {h['weeks_tied']} and higher in "
+        f"{h['weeks_scenarios_higher']}; sign-flip p = {h['sign_flip_p_one_sided']:.3f} "
+        f"one-sided, {h['sign_flip_p_two_sided']:.3f} two-sided"
+    )
+    if all(f["d_lit_equals_d_cal"] for f in facts["primary"].values()):
+        print(
+            "note: (d-lit) and (d-cal) placed units identically: both projections exceed every "
+            "cap, so the tie rule (largest projected shortfall) alone decides where (d) goes"
+        )
+    for name, by_window in facts.items():
+        if name == "h1":
+            continue
+        print(f"{name}:")
+        for w in capacity.windows(cfg):
+            f = by_window[w.name]
+            t = f["totals"]
+            gap = "n/a" if f["gap_closed"] is None else f"{f['gap_closed']:.0%}"
+            print(
+                f"  {w.name:<12} K {f['k']:>4}  none {t['none']:>8,.0f}  best simple "
+                f"{t[f['best_simple']]:>8,.0f} ({f['best_simple']})  (f) {t['scenarios']:>8,.0f}"
+                f"  (e) {t['point']:>8,.0f}  oracle {t['oracle']:>8,.0f}  "
+                f"(f)-best {f['estimate']:>+8,.0f} [{f['lo']:+,.0f}, {f['hi']:+,.0f}]  "
+                f"gap closed {gap}"
+            )
+
+
 # Stages run by `medsupply all`, in order. (`download` is separate: it needs the network.)
-PIPELINE: tuple[str, ...] = ("data", "describe", "forecast", "allocate", "report")
+PIPELINE: tuple[str, ...] = ("data", "describe", "forecast", "allocate", "backtest", "report")
 
 
 def _cmd_all(cfg: config.Config, args: argparse.Namespace) -> int:
@@ -303,6 +418,7 @@ STAGES: dict[str, tuple[Command, str]] = {
     "describe": (_cmd_describe, "ICU demand against normal capacity, statewide and by county"),
     "forecast": (_cmd_forecast, "forecasts, scenarios from past errors, CRPS, model choice"),
     "allocate": (_cmd_allocate, "weekly placements of K units under every policy"),
+    "backtest": (_cmd_backtest, "realized unmet demand, the H1 test and sensitivity runs"),
     "report": (_cmd_report, "figures (light and dark) under docs/"),
     "all": (_cmd_all, "run every stage in order"),
 }
